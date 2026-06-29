@@ -381,7 +381,10 @@ unschedule_linux() {
     [[ -f "$f" ]] && { rm -f "$f"; removed=1; }
   done
   if (( removed )); then
-    command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload || true
+    # Best-effort reload; the removed files are the source of truth. Silence
+    # stderr so a missing user bus (no session/linger) doesn't print a scary
+    # "Failed to connect to bus" even though the unschedule succeeded.
+    command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload 2>/dev/null || true
     ok "Removed systemd user timer ($SYSTEMD_UNIT.timer + .service)."
   else
     info "No systemd schedule to remove."
