@@ -27,15 +27,47 @@ resolver is found, the script **fails loudly** instead of silently doing nothing
 
 ## Install
 
+Run from a **real terminal**, as your **normal user** (not with `sudo` — the
+script calls `sudo` itself, and **refuses to run as root**). `sudo` needs a TTY
+to prompt for your password the first time.
+
+### Clone
+
 ```bash
 git clone https://github.com/husniadil/flushdns.git
 cd flushdns
 ./install-flushdns.sh
 ```
 
-Run from a **real terminal**, as your **normal user** (not with `sudo` — the
-script calls `sudo` itself, and **refuses to run as root**). `sudo` needs a TTY
-to prompt for your password the first time.
+### Without cloning
+
+This script edits a file under `/etc/sudoers.d/`, so the **recommended** path is
+download → review → run — not a blind pipe to a shell:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/husniadil/flushdns/main/install-flushdns.sh -o install-flushdns.sh
+less install-flushdns.sh        # review what it does
+bash install-flushdns.sh        # or: bash install-flushdns.sh --print  (dry run)
+```
+
+If you accept the trade-off, the one-liner works too — `sudo` still prompts for
+your password because it reads from the terminal (`/dev/tty`), not the pipe:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/husniadil/flushdns/main/install-flushdns.sh | bash
+```
+
+Pass flags after `-s --`:
+
+```bash
+curl -fsSL .../install-flushdns.sh | bash -s -- --print      # dry run, write nothing
+curl -fsSL .../install-flushdns.sh | bash -s -- --no-alias   # sudoers rule only
+```
+
+> Pipe to **`bash`**, not `zsh` — the script is bash and relies on bash
+> behaviour. The interpreter you pipe to is unrelated to where the `flushdns`
+> alias is installed; that's detected from your `$SHELL` regardless (so
+> `| zsh` buys you nothing and may break).
 
 After install, reload your shell (the script prints the exact rc file to
 `source` — e.g. `source ~/.zshrc` for zsh, `~/.bashrc`/`~/.bash_profile` for
