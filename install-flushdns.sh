@@ -17,9 +17,11 @@
 # Run as your normal user (NOT with sudo — the script calls sudo itself).
 #
 # Usage:
-#   ./install-flushdns.sh            # install sudoers rule + alias
-#   ./install-flushdns.sh --no-alias # sudoers rule only
-#   ./install-flushdns.sh --print    # dry run: show what would be installed
+#   ./install-flushdns.sh             # install sudoers rule + alias
+#   ./install-flushdns.sh --no-alias  # sudoers rule only
+#   ./install-flushdns.sh --print     # dry run: show what would be installed
+#   ./install-flushdns.sh --schedule 30m  # run the flush automatically every 30m
+#   ./install-flushdns.sh --unschedule    # remove the automatic schedule
 #   ./install-flushdns.sh --uninstall
 #   ./install-flushdns.sh --help
 #
@@ -29,11 +31,18 @@ SUDOERS_FILE="/etc/sudoers.d/flushdns"
 ALIAS_START="# >>> flushdns alias (managed by install-flushdns.sh) >>>"
 ALIAS_END="# <<< flushdns alias <<<"
 
+# Scheduler unit identifiers (per-user; no sudo needed to install/remove).
+LAUNCHD_LABEL="io.github.husniadil.flushdns"
+LAUNCHD_PLIST="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
+SYSTEMD_DIR="$HOME/.config/systemd/user"
+SYSTEMD_UNIT="flushdns"   # -> flushdns.service + flushdns.timer
+
 # Populated by detect_platform():
 OS=""              # macos | linux
 SUDO_GROUP=""      # wheel (macOS) | root (Linux)
 RESOLVER_DESC=""   # human-readable description of what was detected
 FLUSH_CMDS=()      # array of "absolute_path arg arg" strings
+FLUSH_CHAIN=""     # "sudo <cmd1> && sudo <cmd2>" — single source for alias + schedule
 ALIAS_LINE=""      # generated alias definition
 
 err()  { printf '\033[31m✗ %s\033[0m\n' "$*" >&2; }
@@ -98,14 +107,16 @@ detect_platform() {
       ;;
   esac
 
-  # Build the alias from the detected commands: each piece runs under sudo,
-  # chained with &&. Absolute paths guarantee they match the sudoers rule.
+  # Build the flush chain from the detected commands: each piece runs under
+  # sudo, chained with &&. Absolute paths guarantee they match the sudoers rule.
+  # This single chain feeds both the interactive alias and the scheduled job.
   local joined="" c
   for c in "${FLUSH_CMDS[@]}"; do
     [[ -n "$joined" ]] && joined+=" && "
     joined+="sudo $c"
   done
-  ALIAS_LINE="alias flushdns='$joined'"
+  FLUSH_CHAIN="$joined"
+  ALIAS_LINE="alias flushdns='$FLUSH_CHAIN'"
 }
 
 sudoers_rule() {
@@ -249,16 +260,169 @@ uninstall() {
   ok "Uninstalled."
 }
 
+# --- scheduling -----------------------------------------------------------
+# Parse an interval like 30s / 15m / 2h into seconds. Errors on bad input.
+parse_interval() {
+  local spec="$1" n unit
+  if [[ ! "$spec" =~ ^([0-9]+)([smh])$ ]]; then
+    err "Invalid interval '$spec'. Use <number><s|m|h>, e.g. 30m, 2h, 90s."
+    exit 1
+  fi
+  n="${BASH_REMATCH[1]}"; unit="${BASH_REMATCH[2]}"
+  (( n > 0 )) || { err "Interval must be greater than zero."; exit 1; }
+  case "$unit" in
+    s) printf '%s' "$n" ;;
+    m) printf '%s' "$(( n * 60 ))" ;;
+    h) printf '%s' "$(( n * 3600 ))" ;;
+  esac
+}
+
+# The scheduled job runs `sudo <flush>` without a TTY — that's only passwordless
+# if the NOPASSWD rule for THIS user exists. Refuse to schedule otherwise, so we
+# never leave a job that would silently fail or hang.
+#
+# `sudo -n -l <cmd>` exits 0 iff the user may run <cmd> without a password — no
+# prompt, no side effect. $first is left unquoted so the command and its args
+# split into separate words for `sudo -l`. (The sudoers file itself is mode 440,
+# so we can't read it as a normal user; this tests the grant directly instead.)
+require_sudoers_rule() {
+  local first="${FLUSH_CMDS[0]}"
+  if ! sudo -n -l $first >/dev/null 2>&1; then
+    err "Passwordless sudo for '$first' is not available."
+    err "Run './install-flushdns.sh' first to install the rule, then schedule."
+    exit 1
+  fi
+}
+
+schedule_macos() {
+  local seconds="$1"
+  # XML-escape & for the plist (the flush chain contains &&).
+  local cmd="${FLUSH_CHAIN//&/&amp;}"
+  mkdir -p "$(dirname "$LAUNCHD_PLIST")"
+  cat > "$LAUNCHD_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$LAUNCHD_LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>$cmd</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>$seconds</integer>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>
+EOF
+  # Reload: bootout any existing instance (ignore if not loaded), then bootstrap.
+  launchctl bootout "gui/$(id -u)/$LAUNCHD_LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$LAUNCHD_PLIST"
+  ok "Scheduled via launchd every ${seconds}s: $LAUNCHD_PLIST"
+}
+
+unschedule_macos() {
+  launchctl bootout "gui/$(id -u)/$LAUNCHD_LABEL" 2>/dev/null || true
+  if [[ -f "$LAUNCHD_PLIST" ]]; then
+    rm -f "$LAUNCHD_PLIST"
+    ok "Removed launchd schedule: $LAUNCHD_PLIST"
+  else
+    info "No launchd schedule to remove."
+  fi
+}
+
+schedule_linux() {
+  local seconds="$1"
+  command -v systemctl >/dev/null 2>&1 || {
+    err "systemctl not found — systemd user timers are required to schedule on Linux."
+    exit 1
+  }
+  mkdir -p "$SYSTEMD_DIR"
+  cat > "$SYSTEMD_DIR/$SYSTEMD_UNIT.service" <<EOF
+[Unit]
+Description=flushdns — flush the DNS cache
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '$FLUSH_CHAIN'
+EOF
+  cat > "$SYSTEMD_DIR/$SYSTEMD_UNIT.timer" <<EOF
+[Unit]
+Description=flushdns — periodic DNS cache flush
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=${seconds}s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl --user daemon-reload
+  # enable = persistence (symlink); restart = apply the (possibly new) interval
+  # now. `enable --now` alone would NOT re-apply a changed interval to an already
+  # running timer, breaking idempotency on re-schedule.
+  systemctl --user enable "$SYSTEMD_UNIT.timer" >/dev/null 2>&1 || true
+  systemctl --user restart "$SYSTEMD_UNIT.timer"
+  ok "Scheduled via systemd user timer every ${seconds}s: $SYSTEMD_DIR/$SYSTEMD_UNIT.timer"
+  info "Note: user timers run only while you're logged in unless 'loginctl enable-linger $(id -un)' is set."
+}
+
+unschedule_linux() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user disable --now "$SYSTEMD_UNIT.timer" 2>/dev/null || true
+  fi
+  local removed=0
+  for f in "$SYSTEMD_DIR/$SYSTEMD_UNIT.timer" "$SYSTEMD_DIR/$SYSTEMD_UNIT.service"; do
+    [[ -f "$f" ]] && { rm -f "$f"; removed=1; }
+  done
+  if (( removed )); then
+    command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload || true
+    ok "Removed systemd user timer ($SYSTEMD_UNIT.timer + .service)."
+  else
+    info "No systemd schedule to remove."
+  fi
+}
+
+schedule() {
+  local seconds; seconds="$(parse_interval "$1")"
+  detect_platform
+  require_sudoers_rule
+  case "$OS" in
+    macos) schedule_macos "$seconds" ;;
+    linux) schedule_linux "$seconds" ;;
+  esac
+}
+
+# Unschedule needs only the OS, not full resolver detection.
+unschedule_schedule() {
+  case "$(uname)" in
+    Darwin) unschedule_macos ;;
+    Linux)  unschedule_linux ;;
+    *)      err "Unsupported OS: $(uname)."; exit 1 ;;
+  esac
+}
+
 usage() {
   cat <<EOF
 install-flushdns.sh — passwordless DNS cache flush setup (macOS + Linux)
 
 Usage:
-  $0              install sudoers rule + flushdns alias
-  $0 --no-alias   install sudoers rule only
-  $0 --print      show what would be installed, write nothing (no sudo needed)
-  $0 --uninstall  remove the rule and the alias
-  $0 --help       show this help
+  $0                  install sudoers rule + flushdns alias
+  $0 --no-alias       install sudoers rule only
+  $0 --print          show what would be installed, write nothing (no sudo)
+  $0 --schedule <N>   run the flush automatically every N (e.g. 30m, 2h, 90s)
+  $0 --unschedule     remove the automatic schedule
+  $0 --uninstall      remove the rule and the alias
+  $0 --help           show this help
+
+Scheduling uses a per-user launchd agent (macOS) or systemd user timer (Linux),
+and requires the sudoers rule to be installed first. It is idempotent — re-run
+--schedule with a new interval to replace it.
 
 Detected DNS-cache mechanism:
   macOS  dscacheutil + mDNSResponder
@@ -280,6 +444,10 @@ case "${1:-}" in
   --uninstall)   uninstall; exit 0 ;;
   --help|-h)     usage; exit 0 ;;
   --print|-n)    detect_platform; print_plan; exit 0 ;;
+  --schedule)
+    [[ -n "${2:-}" ]] || { err "--schedule needs an interval, e.g. --schedule 30m"; exit 1; }
+    schedule "$2"; ok "Done."; exit 0 ;;
+  --unschedule)  unschedule_schedule; ok "Done."; exit 0 ;;
   --no-alias)    detect_platform; install_sudoers; ok "Done (sudoers only)."; exit 0 ;;
   "")            detect_platform; install_sudoers; install_alias; ok "Done." ;;
   *)             err "Unknown arg: $1"; usage >&2; exit 1 ;;

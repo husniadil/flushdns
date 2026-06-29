@@ -80,12 +80,41 @@ flushdns
 ## Usage
 
 ```bash
-./install-flushdns.sh              # install sudoers rule + flushdns alias
-./install-flushdns.sh --no-alias   # install sudoers rule only
-./install-flushdns.sh --print      # dry run: show what would be installed (no sudo)
-./install-flushdns.sh --uninstall  # remove the rule and the alias
-./install-flushdns.sh --help       # show usage
+./install-flushdns.sh                # install sudoers rule + flushdns alias
+./install-flushdns.sh --no-alias     # install sudoers rule only
+./install-flushdns.sh --print        # dry run: show what would be installed (no sudo)
+./install-flushdns.sh --schedule 30m # run the flush automatically every 30m
+./install-flushdns.sh --unschedule   # remove the automatic schedule
+./install-flushdns.sh --uninstall    # remove the rule and the alias
+./install-flushdns.sh --help         # show usage
 ```
+
+## Scheduling (run the flush automatically)
+
+Flush the DNS cache on a fixed interval, no manual `flushdns` needed:
+
+```bash
+./install-flushdns.sh --schedule 30m   # every 30 minutes (also: 90s, 2h)
+./install-flushdns.sh --unschedule     # stop and remove it
+```
+
+- **Backend** — a per-user **launchd agent** on macOS
+  (`~/Library/LaunchAgents/io.github.husniadil.flushdns.plist`) or a **systemd
+  user timer** on Linux (`~/.config/systemd/user/flushdns.{service,timer}`). No
+  root needed to install or remove it.
+- **Interval** — `<number><s|m|h>`, e.g. `90s`, `30m`, `2h`.
+- **Idempotent** — re-running `--schedule` with a new interval replaces the
+  existing schedule (it never stacks duplicates).
+- **Requires the sudoers rule first** — the scheduled job runs the flush via
+  `sudo` with no terminal, which only works passwordlessly once the rule is
+  installed. `--schedule` checks this with `sudo -n -l` and refuses (with a
+  clear message) if the rule is missing — run `./install-flushdns.sh` first.
+- The job runs the **flush commands directly**, not the `flushdns` alias —
+  schedulers don't load your shell's rc, so aliases aren't available to them.
+
+> **Linux note:** systemd *user* timers only fire while you're logged in. To run
+> them even when logged out, enable lingering once:
+> `sudo loginctl enable-linger "$USER"`.
 
 ## How it works
 
